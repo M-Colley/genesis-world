@@ -1,0 +1,104 @@
+name: Genesis 3844 Ubuntu CPU verification
+
+on:
+  push:
+    branches: [codex/verify-3844-linux-dec17]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    if: github.repository == 'M-Colley/genesis-world' && github.ref == 'refs/heads/codex/verify-3844-linux-dec17'
+    name: MuJoCo ${{ matrix.mujoco }} CPU ndarray
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mujoco: ['3.10.0', '4.0.1']
+    env:
+      EXPECTED_MERGE: 05fed26a9119332a5d530d8ce8c6d4f32b297d4e
+      EXPECTED_TREE: aedfd469e906cb9391c451d7da017c1495fcee97
+      MUJOCO_VERSION: ${{ matrix.mujoco }}
+      GS_ENABLE_NDARRAY: '1'
+      QD_ENABLE_CUDA: '0'
+      QD_ENABLE_AMDGPU: '0'
+      QD_ENABLE_METAL: '0'
+      QD_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Check out the exact reviewed merge
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = 24.04
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD^)" = "$EXPECTED_MERGE"
+          test "$(git rev-parse "${EXPECTED_MERGE}^{tree}")" = "$EXPECTED_TREE"
+          test "$(git ls-files '.github/workflows/*.yml' | grep -v '/scripts/')" = .github/workflows/verify-genesis-3844.yml
+          git worktree add --detach "$RUNNER_TEMP/genesis-source" "$EXPECTED_MERGE"
+          mkdir -p "$RUNNER_TEMP/genesis-proof"
+          git -C "$RUNNER_TEMP/genesis-source" show -s --format='%H%n%T%n%s' | tee "$RUNNER_TEMP/genesis-proof/source.txt"
+          cat /etc/os-release > "$RUNNER_TEMP/genesis-proof/runner.txt"
+          uname -a >> "$RUNNER_TEMP/genesis-proof/runner.txt"
+          python --version >> "$RUNNER_TEMP/genesis-proof/runner.txt"
+      - name: Install the Linux CPU test environment
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y libglu1-mesa libegl-mesa0 libgl1-mesa-dev
+          python -m pip install --upgrade pip setuptools pkg-info wheel
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          cd "$RUNNER_TEMP/genesis-source"
+          python - <<'PY' > "$RUNNER_TEMP/genesis-dev-requirements.txt"
+          import tomllib
+          with open("pyproject.toml", "rb") as f:
+              dev = tomllib.load(f)["project"]["optional-dependencies"]["dev"]
+          for dependency in dev:
+              if not dependency.startswith("mujoco"):
+                  print(dependency)
+          PY
+          python -m pip install '.[render,usd]' "mujoco==$MUJOCO_VERSION" -r "$RUNNER_TEMP/genesis-dev-requirements.txt"
+          python -m pip check
+          python -c 'import os, mujoco; assert mujoco.__version__ == os.environ["MUJOCO_VERSION"]'
+          python -m pip freeze | tee "$RUNNER_TEMP/genesis-proof/dependencies.txt"
+      - name: Run the upstream CPU regression tests
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/genesis-source"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_MERGE"
+          test -z "$(git status --short --untracked-files=no)"
+          python -m pytest -v -ra -n 0 --logical --dev --backend cpu --forked -m 'required and not slow' \
+            --junitxml "$RUNNER_TEMP/genesis-proof/pytest.xml" \
+            tests/rigid/test_constraints.py::test_equality_joint_scaling \
+            tests/rigid/test_constraints.py::test_urdf_mimic \
+            tests/integration/test_integration.py::test_hanging_rigid_cable \
+            2>&1 | tee "$RUNNER_TEMP/genesis-proof/pytest.log"
+          python - <<'PY'
+          import os
+          from collections import Counter
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          xml = Path(os.environ["RUNNER_TEMP"]) / "genesis-proof" / "pytest.xml"
+          cases = list(ElementTree.parse(xml).iter("testcase"))
+          names = Counter(case.attrib["name"].split("[", 1)[0] for case in cases)
+          assert names == {"test_equality_joint_scaling": 2, "test_urdf_mimic": 1, "test_hanging_rigid_cable": 1}, names
+          assert all(case.find(tag) is None for case in cases for tag in ("skipped", "failure", "error"))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: genesis-3844-mujoco-${{ matrix.mujoco }}
+          path: ${{ runner.temp }}/genesis-proof
+          if-no-files-found: warn
+          retention-days: 7
